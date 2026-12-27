@@ -1,4 +1,4 @@
-import {Editor, EditorPosition, TFile, WorkspaceLeaf} from "obsidian";
+import {Editor, EditorPosition, MarkdownView, TFile, Workspace, WorkspaceLeaf} from "obsidian";
 import {SettingsProvider} from "./models/PluginSettings";
 import {serializeError} from "./utils/LoggingUtil";
 
@@ -11,9 +11,13 @@ export class EphemeralPositionHistoryService {
 	currentPosition?: HistoricCursorPosition;
 
 	private lastNavigationTimestampMs = 0;
-	private navigationTargetFile?: TFile;
+	private navigating = false;
 
-	constructor(private settingsProvider: SettingsProvider) {}
+	get isNavigating(): boolean {
+		return this.navigating;
+	}
+
+	constructor(private settingsProvider: SettingsProvider, private workspace: Workspace) {}
 
 	/** update the current position based on the user's scrolling, writing, etc. */
 	updateCurrentPosition(position: HistoricCursorPosition) {
@@ -28,84 +32,92 @@ export class EphemeralPositionHistoryService {
 			}
 
 			this.currentPosition = position;
-		} else if (this.currentPosition && this.currentPosition.epochTimestampMs < position.epochTimestampMs) {
-			this.currentPosition.epochTimestampMs = position.epochTimestampMs;
+		} else if (this.currentPosition && this.currentPosition.epochTimestampMs <= position.epochTimestampMs) {
+			// Keep the latest column without creating a history entry for every keystroke.
+			this.currentPosition = position;
 		}
 	}
 
 	/** the equivalent of "Undo" for the cursor-position */
-	async returnToPreviousPosition(editor: Editor | null, activeLeaf: WorkspaceLeaf | null) {
-		const previousPosition = this.previousPositions.pop();
-
-		if (!previousPosition) {
-			return;
-		}
-
-		const currentPosition = this.currentPosition;
-		this.currentPosition = previousPosition;
-		this.lastNavigationTimestampMs = Date.now();
-
-		if (currentPosition) {
-			this.nextPositions.push(currentPosition);
-			this.nextPositions = this.enforceMaxHistoryLength(this.nextPositions);
-		}
-
-		await this.navigateToPosition(editor, activeLeaf, currentPosition, previousPosition);
+	async returnToPreviousPosition(activeLeaf: WorkspaceLeaf): Promise<void> {
+		await this.navigateHistory(activeLeaf, false);
 	}
 
-	/** the equivalent of "Redo" for the cursor position */
-	async proceedToNextPosition(editor: Editor | null, activeLeaf: WorkspaceLeaf | null) {
-		const nextPosition = this.nextPositions.pop();
+	/** the equivalent of "Redo" for the cursor-position */
+	async proceedToNextPosition(activeLeaf: WorkspaceLeaf): Promise<void> {
+		await this.navigateHistory(activeLeaf, true);
+	}
 
-		if (!nextPosition) {
+	private async navigateHistory(activeLeaf: WorkspaceLeaf, forward: boolean): Promise<void> {
+		const source = forward ? this.nextPositions : this.previousPositions;
+		const destination = forward ? this.previousPositions : this.nextPositions;
+		const target = source[source.length - 1];
+		if (!target || this.navigating) {
 			return;
 		}
 
-		const previousPosition = this.currentPosition;
-		this.currentPosition = nextPosition;
-		this.lastNavigationTimestampMs = Date.now();
+		this.navigating = true;
+		try {
+			const current = this.currentPosition;
+			const reachedPosition = await this.navigateToPosition(activeLeaf, current, target);
+			if (!reachedPosition) {
+				return;
+			}
 
-		if (previousPosition) {
-			this.previousPositions.push(previousPosition);
-			this.previousPositions = this.enforceMaxHistoryLength(this.previousPositions);
+			// Only change the stacks after navigation succeeds.
+			source.pop();
+			if (current) {
+				destination.push(current);
+				if (forward) {
+					this.previousPositions = this.enforceMaxHistoryLength(destination);
+				} else {
+					this.nextPositions = this.enforceMaxHistoryLength(destination);
+				}
+			}
+			this.currentPosition = reachedPosition;
+			this.lastNavigationTimestampMs = Date.now();
+		} finally {
+			this.navigating = false;
 		}
-
-		await this.navigateToPosition(editor, activeLeaf, previousPosition, nextPosition);
 	}
 
 	private async navigateToPosition(
-		editor: Editor | null,
-		activeLeaf: WorkspaceLeaf | null,
+		activeLeaf: WorkspaceLeaf,
 		fromPosition: HistoricCursorPosition | undefined,
 		toPosition: HistoricCursorPosition
-	): Promise<void> {
-		if (fromPosition?.file !== toPosition.file) {
-			this.navigationTargetFile = toPosition.file;
-			try {
-				await activeLeaf?.openFile(toPosition.file)
-			} finally {
-				this.navigationTargetFile = undefined;
-			}
+	): Promise<HistoricCursorPosition | undefined> {
+		const matchingLeaves = this.workspace.getLeavesOfType('markdown')
+			.filter(leaf => leaf.getViewState().state?.file === toPosition.file.path);
+		// Prefer the original tab/split. If it no longer shows the note, use another
+		// tab displaying it or fall back to opening it in the current tab.
+		const targetLeaf = matchingLeaves.find(leaf => leaf === toPosition.leaf)
+			?? matchingLeaves.find(leaf => leaf === activeLeaf)
+			?? matchingLeaves[0]
+			?? activeLeaf;
+		if (!matchingLeaves.includes(targetLeaf)) {
+			await targetLeaf.openFile(toPosition.file);
+		}
+		await targetLeaf.loadIfDeferred();
+		if (targetLeaf !== activeLeaf) {
+			this.workspace.setActiveLeaf(targetLeaf, {focus: true});
 		}
 
-		const editorPosition: EditorPosition = { line: toPosition.line, ch: toPosition.positionInLine };
+		// The old editor may belong to the tab/file we just left.
+		const view = targetLeaf.view;
+		if (!(view instanceof MarkdownView) || view.file?.path !== toPosition.file.path) {
+			return;
+		}
+		const editor = view.editor;
+		if (!editor) {
+			return;
+		}
+		const editorPosition: EditorPosition = {line: toPosition.line, ch: toPosition.positionInLine};
 		const scrollToCenter = await this.shouldScrollToCenter(editor, fromPosition, toPosition);
+		editor.setSelection(editorPosition);
+		editor.scrollIntoView({from: editorPosition, to: editorPosition}, scrollToCenter);
 
-		editor?.setSelection(editorPosition)
-		editor?.scrollIntoView({ from: editorPosition, to: editorPosition }, scrollToCenter);
-	}
-
-	/**
-	 * Returns true (once) if the file is currently being opened by a backward/forward navigation.
-	 * The navigation then sets the cursor position itself, which must not be overwritten
-	 * by restoring the last known position of the file.
-	 */
-	consumeNavigationTarget(filePath: string): boolean {
-		const isTarget = this.navigationTargetFile?.path === filePath;
-		if (isTarget) {
-			this.navigationTargetFile = undefined;
-		}
-		return isTarget;
+		const actualPosition = editor.getCursor("head");
+		return {...toPosition, leaf: targetLeaf, line: actualPosition.line, positionInLine: actualPosition.ch};
 	}
 
 	/**
@@ -121,7 +133,7 @@ export class EphemeralPositionHistoryService {
 		if (!editor) {
 			return false; // cannot scroll anyway
 		}
-		if (!fromPosition || fromPosition?.file !== toPosition.file) {
+		if (!fromPosition || fromPosition.file.path !== toPosition.file.path || fromPosition.leaf !== toPosition.leaf) {
 			return true;
 		}
 
@@ -165,7 +177,7 @@ export class EphemeralPositionHistoryService {
 			return false;
 		}
 
-		if (previousPosition.file.path !== newPosition.file.path) {
+		if (previousPosition.file.path !== newPosition.file.path || previousPosition.leaf !== newPosition.leaf) {
 			return true;
 		}
 
@@ -194,6 +206,7 @@ export class EphemeralPositionHistoryService {
 
 interface HistoricCursorPosition {
 	file: TFile;
+	leaf: WorkspaceLeaf;
 	line: number;
 	positionInLine: number;
 	epochTimestampMs: number;

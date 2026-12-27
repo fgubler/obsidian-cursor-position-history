@@ -36,4 +36,13 @@ export default defineConfig(
 			'obsidianmd/ui/sentence-case': ['warn', { brands: DEFAULT_BRANDS.filter((brand) => brand !== 'Cursor') }],
 		},
 	},
+	{
+		// These tests run in Node, against mocked Obsidian objects, not on mobile.
+		files: ['tests/**/*.ts'],
+		rules: {
+			'obsidianmd/no-nodejs-modules': 'off',
+			'obsidianmd/no-global-this': 'off',
+			'obsidianmd/no-tfile-tfolder-cast': 'off',
+		},
+	},
 );
