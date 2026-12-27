@@ -41,6 +41,7 @@ Requirements: [Node.js](https://nodejs.org) (a current LTS version) and npm.
 Please make sure that the following commands succeed:
 
 ```bash
+npm test        # cursor-history regression tests with mocked Obsidian views
 npm run lint    # ESLint
 npm run build   # type-check & production build
 ```

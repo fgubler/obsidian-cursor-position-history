@@ -1,4 +1,4 @@
-import {Editor, MarkdownView, Plugin, TAbstractFile, Tasks} from "obsidian";
+import {Editor, MarkdownView, Plugin, TAbstractFile, TFile, Tasks, WorkspaceLeaf} from "obsidian";
 import {SettingsTab} from "./SettingsTab";
 import {logRejection, serializeError} from "./utils/LoggingUtil";
 import {copySerializable} from "./utils/BaseUtil";
@@ -24,15 +24,15 @@ export class CursorPositionHistoryPlugin extends Plugin implements SettingsProvi
 	historyService!: EphemeralPositionHistoryService;
 
 	latestCursorState: CursorState | undefined;
-	lastLoadedFileName: string;
+	private activeFileContext?: ActiveFileContext;
 
 	loadingFile = false;
 
 	private saveTimeoutId: number | undefined;
 
 	async onload() {
-		console.log(`${PLUGIN_NAME} version ${this.manifest.version} loaded`);
-		this.historyService = new EphemeralPositionHistoryService(this);
+		console.debug(`${PLUGIN_NAME} version ${this.manifest.version} loaded`);
+		this.historyService = new EphemeralPositionHistoryService(this, this.app.workspace);
 
 		await this.loadSettings();
 		await this.initializeDatabase();
@@ -59,10 +59,11 @@ export class CursorPositionHistoryPlugin extends Plugin implements SettingsProvi
 	}
 
 	private async registerEvents(): Promise<void> {
-		this.registerEvent(
-			this.app.workspace.on('file-open', () =>
-				logRejection(this.restoreCursorState(), 'failed to restore cursor state'))
-		);
+		const onActiveFileChanged = () =>
+			logRejection(this.restoreCursorState(), 'failed to restore cursor state');
+		this.registerEvent(this.app.workspace.on('file-open', onActiveFileChanged));
+		// Switching between two leaves showing the same file may not emit file-open.
+		this.registerEvent(this.app.workspace.on('active-leaf-change', onActiveFileChanged));
 
 		this.registerEvent(
 			this.app.workspace.on('quit', (tasks: Tasks) => {
@@ -104,17 +105,15 @@ export class CursorPositionHistoryPlugin extends Plugin implements SettingsProvi
 		this.addCommand({
 			id: 'previous-cursor-position',
 			name: 'Return to previous cursor position',
-			editorCallback: async (editor: Editor, _: MarkdownView) => {
-				const activeLeaf = this.app.workspace.getMostRecentLeaf();
-				await this.historyService.returnToPreviousPosition(editor, activeLeaf);
+			editorCallback: async (_editor: Editor, view: MarkdownView) => {
+				await this.navigateHistory(view.leaf, false);
 			}
 		});
 		this.addCommand({
 			id: 'cursor-position-forward',
 			name: 'Re-return to next cursor position',
-			editorCallback: async (editor: Editor, _: MarkdownView) => {
-				const activeLeaf = this.app.workspace.getMostRecentLeaf();
-				await this.historyService.proceedToNextPosition(editor, activeLeaf);
+			editorCallback: async (_editor: Editor, view: MarkdownView) => {
+				await this.navigateHistory(view.leaf, true);
 			}
 		});
 	}
@@ -134,32 +133,76 @@ export class CursorPositionHistoryPlugin extends Plugin implements SettingsProvi
 
 
 	checkCursorStateChanged() {
-		const activeFile = this.app.workspace.getActiveFile();
-		const fileName = activeFile?.path;
+		if (this.historyService.isNavigating) {
+			return;
+		}
 
-		// wait until the file is loaded
-		if (!fileName || !this.lastLoadedFileName || fileName != this.lastLoadedFileName || this.loadingFile) {
+		const context = this.activeFileContext;
+		if (!context || !this.isActiveContext(context)) {
+			// A view may not be ready yet when the workspace events fire.
+			logRejection(this.restoreCursorState(), 'failed to restore cursor state');
+			return;
+		}
+		if (this.loadingFile) {
 			return;
 		}
 
 		const state = this.getCursorState();
-
-		if (!this.latestCursorState) {
-			this.latestCursorState = state;
-		}
-
 		if (this.shouldSaveState(state)) {
 			logRejection(this.saveCursorState(state), 'failed to save cursor state');
 			this.latestCursorState = state;
+			this.recordHistoryPosition(context, state);
+		} else if (!this.latestCursorState) {
+			this.latestCursorState = state;
+			this.recordHistoryPosition(context, state);
+		}
+	}
 
-			if (activeFile && state.cursor) {
-				this.historyService.updateCurrentPosition({
-					file: activeFile,
-					line: state.cursor.to.line,
-					positionInLine: state.cursor.to.ch,
-					epochTimestampMs: Date.now()
-				})
+	private recordHistoryPosition(context: ActiveFileContext, state: CursorState): void {
+		if (state.cursor) {
+			this.historyService.updateCurrentPosition({
+				file: context.file,
+				leaf: context.leaf,
+				line: state.cursor.to.line,
+				positionInLine: state.cursor.to.ch,
+				epochTimestampMs: Date.now()
+			});
+		}
+	}
+
+	private async navigateHistory(leaf: WorkspaceLeaf, forward: boolean): Promise<void> {
+		if (this.historyService.isNavigating) {
+			return;
+		}
+		// Capture a cursor move that occurred since the last polling tick.
+		this.checkCursorStateChanged();
+		const context = this.getActiveFileContext();
+		if (context) {
+			// In particular, the user may navigate back before a new note's delayed
+			// cursor restoration has completed.
+			this.recordHistoryPosition(context, this.getCursorState());
+		}
+		const navigation = forward
+			? this.historyService.proceedToNextPosition(leaf)
+			: this.historyService.returnToPreviousPosition(leaf);
+		if (!this.historyService.isNavigating) {
+			await navigation;
+			return; // no position in this direction
+		}
+
+		// Cancel pending file restores; navigation itself sets the target cursor.
+		this.activeFileContext = undefined;
+		this.loadingFile = false;
+		try {
+			await navigation;
+		} finally {
+			this.activeFileContext = this.getActiveFileContext();
+			const state = this.getCursorState();
+			if (this.shouldSaveState(state)) {
+				logRejection(this.saveCursorState(state), 'failed to save cursor state');
 			}
+			this.latestCursorState = state;
+			this.refreshLoadedLeaves();
 		}
 	}
 
@@ -214,79 +257,95 @@ export class CursorPositionHistoryPlugin extends Plugin implements SettingsProvi
 
 
 	async saveCursorState(st: CursorState) {
-		const fileName = this.app.workspace.getActiveFile()?.path;
-		if (fileName && fileName == this.lastLoadedFileName) { //do not save if file changed or was not loaded
-			this.database[fileName] = st;
+		const context = this.activeFileContext;
+		if (context && this.isActiveContext(context)) {
+			this.database[context.file.path] = st;
 		}
 	}
 
-
 	async restoreCursorState() {
-		const fileName = this.app.workspace.getActiveFile()?.path;
-
-		if (!fileName || this.loadingFile && this.lastLoadedFileName == fileName) { // already started loading
+		if (!this.app.workspace.layoutReady || this.historyService.isNavigating) {
 			return;
 		}
-
-		const openedByHistoryNavigation = this.historyService.consumeNavigationTarget(fileName);
-
-		if (this.isActiveFileAlreadyLoaded()) {
-			this.lastLoadedFileName = fileName; // also makes a pending restore for another file abort
-			this.latestCursorState = this.getCursorState();
-			this.loadingFile = false; // abort => not loading anymore
+		const context = this.getActiveFileContext();
+		const previous = this.activeFileContext;
+		if (previous && this.isActiveContext(previous)) {
+			return; // file-open and active-leaf-change can both report this activation
+		}
+		// Capture a move made in the departing tab since the last poll, if that
+		// tab still displays the note (not if its editor has opened a different file).
+		const previousView = previous?.leaf.view;
+		if (previous && previousView instanceof MarkdownView &&
+			previousView.file?.path === previous.filePath && previousView.editor) {
+			this.recordHistoryPosition(previous, this.getCursorState(previousView.editor));
+		}
+		if (!context) {
+			this.activeFileContext = undefined;
+			this.loadingFile = false;
+			this.latestCursorState = undefined;
 			return;
 		}
-
-		this.loadedLeafIdList = this.app.workspace.getLeavesOfType("markdown")
-			.map(leaf => createFileIdentifier(leaf) ?? INVALID_FILE_IDENTIFIER)
-			.filter(fileIdentifier => fileIdentifier !== INVALID_FILE_IDENTIFIER);
-
+		const alreadyLoaded = this.loadedLeafIdList.includes(
+			createFileIdentifier(context.leaf) ?? INVALID_FILE_IDENTIFIER);
+		this.activeFileContext = context;
+		this.latestCursorState = undefined;
 		this.loadingFile = true;
 
-		if (this.lastLoadedFileName != fileName) {
-			this.latestCursorState = {}
-			this.lastLoadedFileName = fileName;
-
-			let state: CursorState | undefined = undefined;
-
-			if (fileName) {
-				state = this.database[fileName];
-				if (state && !openedByHistoryNavigation) {
-					// wait until the file is ready
-					await sleep(this.settings.delayAfterFileOpeningMs)
-					if (this.wasSupersededBy(fileName)) {
-						return; // another file was opened meanwhile
+		try {
+			if (!alreadyLoaded) {
+				this.refreshLoadedLeaves();
+				const state = this.database[context.file.path];
+				if (state) {
+					// Wait for the new note to load, without overriding a heading/block link.
+					await sleep(this.settings.delayAfterFileOpeningMs);
+					if (!this.isCurrentRestore(context)) {
+						return;
 					}
-
-					// Don't scroll when the file was opened by a link which already scrolls and highlights text
-					// (because it e.g. targets a specific heading)
-					const containsFlashingSpan = this.app.workspace.containerEl.querySelector('span.is-flashing');
-
-					if (!containsFlashingSpan) {
-						const delayMs = 10;
-						await sleep(delayMs)
-						if (this.wasSupersededBy(fileName)) {
+					if (!this.app.workspace.containerEl.querySelector('span.is-flashing')) {
+						await sleep(10);
+						if (!this.isCurrentRestore(context)) {
 							return;
 						}
 						this.setCursorState(state);
 					}
 				}
 			}
-			this.latestCursorState = state;
+
+			if (this.isCurrentRestore(context)) {
+				// An activation is a history position even if the cursor never moves.
+				const state = this.getCursorState();
+				this.latestCursorState = state;
+				this.recordHistoryPosition(context, state);
+			}
+		} finally {
+			if (this.activeFileContext === context) {
+				this.loadingFile = false;
+			}
 		}
-
-		this.loadingFile = false;
 	}
 
-	/** @return true if a newer restoreCursorState() call for a different file started while this one was waiting. */
-	private wasSupersededBy(fileName: string): boolean {
-		return this.lastLoadedFileName !== fileName;
+	private getActiveFileContext(): ActiveFileContext | undefined {
+		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (view?.file) {
+			return {leaf: view.leaf, file: view.file, filePath: view.file.path};
+		}
 	}
 
-	private isActiveFileAlreadyLoaded(): boolean {
-		const activeLeaf = this.app.workspace.getMostRecentLeaf();
-		const fileIdentifier = createFileIdentifier(activeLeaf);
-		return this.loadedLeafIdList.includes(fileIdentifier ?? INVALID_FILE_IDENTIFIER);
+	private isActiveContext(context: ActiveFileContext): boolean {
+		const active = this.getActiveFileContext();
+		return active?.leaf === context.leaf && active.filePath === context.filePath;
+	}
+
+	private isCurrentRestore(context: ActiveFileContext): boolean {
+		// Object identity also detects A -> B -> A while a restore of A is waiting.
+		return this.activeFileContext === context && this.isActiveContext(context)
+			&& !this.historyService.isNavigating;
+	}
+
+	private refreshLoadedLeaves(): void {
+		this.loadedLeafIdList = this.app.workspace.getLeavesOfType("markdown")
+			.map(leaf => createFileIdentifier(leaf) ?? INVALID_FILE_IDENTIFIER)
+			.filter(fileIdentifier => fileIdentifier !== INVALID_FILE_IDENTIFIER);
 	}
 
 	async readDatabase(): Promise<{ [filePath: string]: CursorState; }> {
@@ -317,9 +376,8 @@ export class CursorPositionHistoryPlugin extends Plugin implements SettingsProvi
 		}
 	}
 
-	getCursorState(): CursorState {
+	getCursorState(editor = this.getEditor()): CursorState {
 		const state: CursorState = {};
-		const editor = this.getEditor();
 
 		if (editor) {
 			state.scrollState = editor.getScrollInfo();
@@ -375,4 +433,11 @@ export class CursorPositionHistoryPlugin extends Plugin implements SettingsProvi
 		}
 	}
 
+}
+
+/** A note in a specific editor tab/pane, not just a file path. */
+interface ActiveFileContext {
+	leaf: WorkspaceLeaf;
+	file: TFile;
+	filePath: string;
 }
